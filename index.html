@@ -157,8 +157,10 @@ main{max-width:760px;margin:0 auto;padding:16px 12px 80px}
     </div>
     <div class="row">
       <div class="field grow"><label>現場住所（名称など）</label><input data-p="address" type="text"><button class="clr" tabindex="-1">×</button></div>
-      <button class="btn tonal" id="gpsBtn">📍 現在地(GPS)を記録</button>
-      <button class="btn" id="serialBtn" style="display:none" title="USB接続のGPSドングルから取得">🛰 USB-GPS</button>
+    </div>
+    <div class="row">
+      <div class="field grow"><label>位置（緯度, 経度）例: 35.24076, 136.22259</label><input id="gpsInput" type="text" inputmode="decimal" placeholder="35.24076, 136.22259" autocomplete="off"><button class="clr" tabindex="-1">×</button></div>
+      <button class="btn tonal" id="gpsBtn">📍 現在地(GPS)を入力</button>
     </div>
     <div class="gps" id="gpsView"></div>
   </div>
@@ -315,7 +317,7 @@ function seasonOf(month){ // 1-12
   return 's12_2';
 }
 function blankInput(){
-  return {customer:'',address:'',date:'',gps:null,totalArea:'',weedPct:100,
+  return {customer:'',address:'',date:'',gps:null,gpsText:'',totalArea:'',weedPct:100,
     ratios:{mower:0,mowerCollect:0,brush:0,brushCollect:0,hand:0},
     grass:'base',
     ground:{curing:null,stoneMud:null,uncertain:null,posture:null}, // null=なし / 数値=該当面積%
@@ -502,8 +504,9 @@ function buildInputUI(){
   $('#dateClr').onclick=()=>{input.date='';syncInputUI();saveDraft()};
   // GPS
   $('#gpsBtn').onclick=gpsByDevice;
-  if('serial' in navigator) $('#serialBtn').style.display='';
-  $('#serialBtn').onclick=gpsBySerial;
+  $('#gpsInput').addEventListener('input',()=>{
+    const t=$('#gpsInput').value; input.gpsText=t; input.gps=parseLatLng(t); renderGps(); saveDraft();
+  });
   $('#calcBtn').onclick=()=>{lastResult=compute(input,settings);renderResult();show('result')};
 }
 function syncInputUI(){
@@ -550,12 +553,21 @@ function refreshCalcViews(){
   $('#treeView').textContent=tsum>0?`雑木伐採 合計: ${yen(tsum)}`:'';
   $('#bambooView').textContent=n>0?`推定本数: ${n}本 × ${yen(settings.bamboo)} ＝ ${yen(n*settings.bamboo)}`:'';
 }
+// 「35.24076, 136.22259」形式（全角・読点・GoogleマップのURLも可）を読み取る
+function parseLatLng(t){
+  if(!t) return null;
+  t=String(t).replace(/[０-９．－，]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xFEE0)).replace(/[、\u3000]/g,',');
+  const m=t.match(/(-?\d{1,2}(?:\.\d+)?)\s*[,\s]\s*(-?\d{1,3}(?:\.\d+)?)/);
+  if(!m) return null;
+  const lat=parseFloat(m[1]), lng=parseFloat(m[2]);
+  return (Math.abs(lat)<=90&&Math.abs(lng)<=180)?{lat,lng}:null;
+}
 function renderGps(){
-  const g=input.gps;
-  $('#gpsView').innerHTML=g?`GPS座標: ${g.lat.toFixed(5)}, ${g.lng.toFixed(5)}
-    <a href="https://www.google.com/maps/search/?api=1&query=${g.lat},${g.lng}" target="_blank" rel="noopener">(ここをタップすると地図が開きます)</a>
-    <button class="x" id="gpsDel">削除</button>`:'';
-  if(g) $('#gpsDel').onclick=()=>{input.gps=null;renderGps();saveDraft()};
+  const g=input.gps, el=$('#gpsInput');
+  if(document.activeElement!==el) el.value=input.gpsText!=null&&input.gpsText!==''?input.gpsText:(g?`${g.lat.toFixed(5)}, ${g.lng.toFixed(5)}`:'');
+  const t=el.value.trim();
+  $('#gpsView').innerHTML=g?`<a href="https://www.google.com/maps/search/?api=1&query=${g.lat},${g.lng}" target="_blank" rel="noopener">📍 ${g.lat.toFixed(5)}, ${g.lng.toFixed(5)}（ここをタップすると地図が開きます）</a>`
+    :(t?'<span style="color:var(--red)">「35.24076, 136.22259」のように、緯度と経度をカンマで区切って入力してください</span>':'');
 }
 
 /* ---------- GPS ---------- */
@@ -563,39 +575,11 @@ function gpsByDevice(){
   if(!navigator.geolocation){toast('この端末では位置情報が使えません');return}
   toast('現在地を取得しています...');
   navigator.geolocation.getCurrentPosition(p=>{
-    input.gps={lat:p.coords.latitude,lng:p.coords.longitude};renderGps();saveDraft();
+    input.gps={lat:p.coords.latitude,lng:p.coords.longitude};input.gpsText=`${input.gps.lat.toFixed(5)}, ${input.gps.lng.toFixed(5)}`;
+    $('#gpsInput').value=input.gpsText;renderGps();saveDraft();
     toast('現在地を正常に記録しました');
   },e=>toast('位置情報を取得できませんでした: '+(e.code===1?'許可されていません':e.message)),{enableHighAccuracy:true,timeout:20000,maximumAge:0});
 }
-function nmeaToDeg(v,h){if(!v)return NaN;const dot=v.indexOf('.');const deg=parseFloat(v.slice(0,dot-2));const min=parseFloat(v.slice(dot-2));let d=deg+min/60;if(h==='S'||h==='W')d=-d;return d}
-async function gpsBySerial(){
-  let port;
-  try{ port=await navigator.serial.requestPort(); }catch(e){toast('GPSドングルが選択されませんでした');return}
-  try{
-    await port.open({baudRate:9600});
-  }catch(e){toast('COMポートを開けませんでした: '+e.message);return}
-  toast('GPS機器から測位データを待機中...');
-  const reader=port.readable.getReader(); const dec=new TextDecoder(); let buf=''; const t0=Date.now(); let got=null, sawV=false;
-  try{
-    while(Date.now()-t0<60000&&!got){
-      const r=await Promise.race([reader.read(),new Promise(res=>setTimeout(()=>res({timeout:true}),3000))]);
-      if(r.timeout) continue; if(r.done) break;
-      buf+=dec.decode(r.value); let i;
-      while((i=buf.indexOf('\n'))>=0){
-        const line=buf.slice(0,i).trim(); buf=buf.slice(i+1);
-        if(/^\$G[PN]RMC,/.test(line)){
-          const f=line.split(',');
-          if(f[2]==='A'){const lat=nmeaToDeg(f[3],f[4]),lng=nmeaToDeg(f[5],f[6]); if(isFinite(lat)&&isFinite(lng)){got={lat,lng};break}}
-          else if(!sawV){sawV=true;toast('衛星を捕捉中です(LED点滅待ち)。屋外でお試しください')}
-        }
-      }
-    }
-  }catch(e){toast('通信エラー: '+e.message)}
-  try{reader.cancel();reader.releaseLock();await port.close()}catch(e){}
-  if(got){input.gps=got;renderGps();saveDraft();toast('現在地を正常に記録しました')}
-  else toast('測位できませんでした。屋外で再度お試しください');
-}
-
 /* ============================================================
    結果画面
    ============================================================ */
